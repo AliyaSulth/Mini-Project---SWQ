@@ -7,7 +7,7 @@ import requests
 import streamlit as st
 
 
-API_BASE_URL = "http://localhost:5000"
+API_BASE_URL = "http://10.104.52.11:5000"
 HISTORY_LIMIT = 30
 REQUEST_TIMEOUT_SECONDS = 4
 

@@ -2,137 +2,153 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 
-// ================= Wi-Fi & Backend Configuration =================
-const char* WIFI_SSID     = "REDMI Note 17 Pro 5G"; // Replace with your hotspot SSID
-const char* WIFI_PASSWORD = "123456789"; // Replace with your hotspot password
-const char* SERVER_URL    = "http://192.168.1.113:5000/api/readings"; // Replace with Jayanth's IPv4
+const char* WIFI_SSID = "REDMI Note 17 Pro 5G";
+const char* WIFI_PASSWORD = "123456789";
+const char* SERVER_URL = "http://192.168.1.113:5000/api/readings";
 
-// ================= Pin & Sensor Configuration ====================
-#define TDS_PIN 34
-#define PH_PIN  35
+constexpr uint8_t PH_PIN = 34;
+constexpr uint8_t TDS_PIN = 35;
+constexpr uint8_t SAMPLE_COUNT = 10;
+constexpr uint8_t TRIM_COUNT = 2;
+constexpr unsigned long SEND_INTERVAL_MS = 2000;
+constexpr unsigned long WIFI_RECONNECT_INTERVAL_MS = 10000;
+constexpr float ADC_REFERENCE_VOLTAGE = 3.3f;
+constexpr float ADC_MAX_COUNT = 4095.0f;
+constexpr float NEUTRAL_VOLTAGE = 2.50f;
+constexpr float PH_SLOPE = 0.18f;
+constexpr float WATER_TEMPERATURE_C = 25.0f;
 
-const bool USE_PH_SENSOR = false; // Set to true next week when pH sensor arrives
-const float VREF = 3.3;           // ESP32 ADC reference voltage
-const int SCOUNT = 30;            // Number of samples for median filter
-const float TEMPERATURE = 25.0;   // Default water temperature in Celsius
+unsigned long lastCycleStartedAt = 0;
+unsigned long lastWifiReconnectAt = 0;
+bool firstCycle = true;
+bool wifiConnectedPreviously = false;
 
-// pH calibration constants (used next week when USE_PH_SENSOR = true)
-const float PH_VOLTAGE_AT_PH7 = 1.65;
-const float PH_VOLTAGE_AT_PH4 = 2.05;
-
-int analogBuffer[SCOUNT];
-int analogBufferTemp[SCOUNT];
-unsigned long lastSendTime = 0;
-const unsigned long SEND_INTERVAL = 5000; // Send every 5 seconds
-
-// Median filter to remove analog noise
-int getMedianNum(int bArray[], int iFilterLen) {
-  int bTab[iFilterLen];
-  for (byte i = 0; i < iFilterLen; i++) {
-    bTab[i] = bArray[i];
+float readFilteredVoltage(uint8_t pin) {
+  uint16_t samples[SAMPLE_COUNT];
+  for (uint8_t i = 0; i < SAMPLE_COUNT; ++i) {
+    samples[i] = analogRead(pin);
+    delay(10);
   }
-  int i, j, bTemp;
-  for (j = 0; j < iFilterLen - 1; j++) {
-    for (i = 0; i < iFilterLen - j - 1; i++) {
-      if (bTab[i] > bTab[i + 1]) {
-        bTemp = bTab[i];
-        bTab[i] = bTab[i + 1];
-        bTab[i + 1] = bTemp;
+
+  for (uint8_t i = 0; i < SAMPLE_COUNT - 1; ++i) {
+    for (uint8_t j = i + 1; j < SAMPLE_COUNT; ++j) {
+      if (samples[i] > samples[j]) {
+        const uint16_t value = samples[i];
+        samples[i] = samples[j];
+        samples[j] = value;
       }
     }
   }
-  if ((iFilterLen & 1) > 0) {
-    bTemp = bTab[(iFilterLen - 1) / 2];
-  } else {
-    bTemp = (bTab[iFilterLen / 2] + bTab[iFilterLen / 2 - 1]) / 2;
+
+  uint32_t trimmedSum = 0;
+  for (uint8_t i = TRIM_COUNT; i < SAMPLE_COUNT - TRIM_COUNT; ++i) {
+    trimmedSum += samples[i];
   }
-  return bTemp;
+
+  const float averageAdc =
+      trimmedSum / static_cast<float>(SAMPLE_COUNT - 2 * TRIM_COUNT);
+  return averageAdc * (ADC_REFERENCE_VOLTAGE / ADC_MAX_COUNT);
 }
 
-float readTDS() {
-  for (int i = 0; i < SCOUNT; i++) {
-    analogBuffer[i] = analogRead(TDS_PIN);
-    delay(20);
-  }
-  int medianADC = getMedianNum(analogBuffer, SCOUNT);
-  float averageVoltage = medianADC * (VREF / 4095.0);
-
-  // Temperature compensation formula
-  float compensationCoefficient = 1.0 + 0.02 * (TEMPERATURE - 25.0);
-  float compensationVoltage = averageVoltage / compensationCoefficient;
-
-  // Convert voltage to TDS (ppm)
-  float tdsValue = (133.42 * pow(compensationVoltage, 3)
-                  - 255.86 * pow(compensationVoltage, 2)
-                  + 857.39 * compensationVoltage) * 0.5;
-
-  return (tdsValue < 0) ? 0.0 : tdsValue;
+float calculatePh(float voltage) {
+  const float ph = 7.0f + ((NEUTRAL_VOLTAGE - voltage) / PH_SLOPE);
+  return constrain(ph, 0.0f, 14.0f);
 }
 
-float readPH() {
-  if (!USE_PH_SENSOR) {
-    return 7.2; // Simulated normal pH until pH sensor arrives next week
-  }
-  int rawPH = analogRead(PH_PIN);
-  float voltage = rawPH * (VREF / 4095.0);
-  float slope = (4.0 - 7.0) / (PH_VOLTAGE_AT_PH4 - PH_VOLTAGE_AT_PH7);
-  float phValue = 7.0 + slope * (voltage - PH_VOLTAGE_AT_PH7);
-  return constrain(phValue, 0.0, 14.0);
+float calculateTds(float voltage) {
+  const float temperatureCoefficient =
+      1.0f + 0.02f * (WATER_TEMPERATURE_C - 25.0f);
+  const float compensatedVoltage = voltage / temperatureCoefficient;
+  const float voltageSquared = compensatedVoltage * compensatedVoltage;
+  const float voltageCubed = voltageSquared * compensatedVoltage;
+  const float tds = (133.42f * voltageCubed -
+                     255.86f * voltageSquared +
+                     857.39f * compensatedVoltage) * 0.5f;
+  return tds < 0.0f ? 0.0f : tds;
 }
 
-void connectWiFi() {
-  if (WiFi.status() == WL_CONNECTED) return;
-
-  Serial.print("Connecting to WiFi");
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
-    delay(500);
-    Serial.print(".");
-    attempts++;
-  }
-
+void maintainWiFi() {
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("\nWiFi Connected! ESP32 IP: " + WiFi.localIP().toString());
-  } else {
-    Serial.println("\nWiFi connection failed. Will retry...");
+    if (!wifiConnectedPreviously) {
+      wifiConnectedPreviously = true;
+      Serial.printf("Wi-Fi connected. ESP32 IP: %s\n",
+                    WiFi.localIP().toString().c_str());
+    }
+    return;
   }
+
+  if (wifiConnectedPreviously) {
+    wifiConnectedPreviously = false;
+    Serial.println("Wi-Fi connection lost.");
+  }
+
+  const unsigned long now = millis();
+  if (now - lastWifiReconnectAt >= WIFI_RECONNECT_INTERVAL_MS) {
+    lastWifiReconnectAt = now;
+    Serial.println("Wi-Fi disconnected; attempting reconnect.");
+    WiFi.reconnect();
+  }
+}
+
+void sendReading(float phVoltage, float ph, float tdsVoltage, float tds) {
+  const String payload = "{\"tds\":" + String(tds, 2) +
+                         ",\"ph\":" + String(ph, 2) + "}";
+  Serial.printf("pH: %.2f (GPIO %u, %.3f V) | TDS: %.2f ppm (GPIO %u, %.3f V)\n",
+                ph, static_cast<unsigned>(PH_PIN), phVoltage, tds,
+                static_cast<unsigned>(TDS_PIN), tdsVoltage);
+  Serial.printf("POST %s -> %s\n", SERVER_URL, payload.c_str());
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("POST skipped: Wi-Fi is not connected.");
+    return;
+  }
+
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(3000);
+  if (!http.begin(client, SERVER_URL)) {
+    Serial.println("POST failed: could not start HTTP connection.");
+    return;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  const int status = http.POST(payload);
+  Serial.printf("HTTP status: %d\n", status);
+  if (status > 0) {
+    Serial.printf("Server response: %s\n", http.getString().c_str());
+  } else {
+    Serial.printf("POST error: %s\n", http.errorToString(status).c_str());
+  }
+  http.end();
 }
 
 void setup() {
   Serial.begin(115200);
-  pinMode(TDS_PIN, INPUT);
-  pinMode(PH_PIN, INPUT);
-  connectWiFi();
+  analogReadResolution(12);
+  analogSetPinAttenuation(PH_PIN, ADC_11db);
+  analogSetPinAttenuation(TDS_PIN, ADC_11db);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  lastWifiReconnectAt = millis();
+  Serial.println("Starting water quality monitor; connecting to Wi-Fi.");
 }
 
 void loop() {
-  if (WiFi.status() != WL_CONNECTED) {
-    connectWiFi();
+  maintainWiFi();
+  const unsigned long now = millis();
+  if (!firstCycle && now - lastCycleStartedAt < SEND_INTERVAL_MS) {
+    delay(10);
+    return;
   }
 
-  if (millis() - lastSendTime >= SEND_INTERVAL) {
-    lastSendTime = millis();
+  firstCycle = false;
+  lastCycleStartedAt = millis();
 
-    float tds = readTDS();
-    float ph  = readPH();
-
-    String jsonPayload = "{\"tds\": " + String(tds, 2) + ", \"ph\": " + String(ph, 2) + "}";
-    Serial.println("Sending -> " + jsonPayload);
-
-    if (WiFi.status() == WL_CONNECTED) {
-      HTTPClient http;
-      http.begin(SERVER_URL);
-      http.addHeader("Content-Type", "application/json");
-
-      int httpResponseCode = http.POST(jsonPayload);
-      Serial.print("HTTP Status: ");
-      Serial.println(httpResponseCode);
-
-      if (httpResponseCode > 0) {
-        Serial.println("Response: " + http.getString());
-      }
-      http.end();
-    }
-  }
+  const float phVoltage = readFilteredVoltage(PH_PIN);
+  const float ph = calculatePh(phVoltage);
+  const float tdsVoltage = readFilteredVoltage(TDS_PIN);
+  const float tds = calculateTds(tdsVoltage);
+  sendReading(phVoltage, ph, tdsVoltage, tds);
 }
